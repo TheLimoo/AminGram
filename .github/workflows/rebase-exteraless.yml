@@ -1,0 +1,132 @@
+# Rebase AminGram onto exteraless 13.4.6 (pinned 0a2820e) and build APK.
+# Artifact only: NO release publish, NO main/staging touch.
+# Secrets: AMINGRAM_KEYSTORE_B64, AMINGRAM_KEYSTORE_PASSWORD,
+# AMINGRAM_KEY_ALIAS, AMINGRAM_KEY_PASSWORD, API_ID, API_HASH.
+# Secret values are never printed (env only, keystore decoded to disk).
+
+name: Rebase AminGram onto exteraless 13.4.6
+
+on:
+  push:
+    branches:
+      - exteraless-13.4.6
+    paths:
+      - .github/workflows/rebase-exteraless.yml
+      - scripts/rebase_exteraless.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rebase-exteraless
+  cancel-in-progress: true
+
+jobs:
+  rebase-and-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Check out exteraless-13.4.6
+        uses: actions/checkout@v4
+        with:
+          ref: exteraless-13.4.6
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install nasm
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq nasm
+
+      - name: Install Android SDK 37.0 + build-tools 36.0.0 + CMake
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$ANDROID_HOME/cmdline-tools/16.0/bin/sdkmanager"
+          fi
+          yes | "$SDKMANAGER" --licenses > /dev/null
+          "$SDKMANAGER" "platforms;android-37.0" "build-tools;36.0.0" "cmake;3.31.6"
+
+      - name: Restore NDK 27.2.12479018 cache
+        id: ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          key: ndk-27.2.12479018
+
+      - name: Install NDK 27.2.12479018
+        if: steps.ndk-cache.outputs.cache-hit != 'true'
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$ANDROID_HOME/cmdline-tools/16.0/bin/sdkmanager"
+          fi
+          "$SDKMANAGER" "ndk;27.2.12479018"
+
+      - name: Rebase onto exteraless 13.4.6
+        run: |
+          set -o pipefail
+          python3 scripts/rebase_exteraless.py 2>&1 | tee rebase.log
+
+      - name: Upload rebase log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rebase-log
+          path: rebase.log
+          if-no-files-found: warn
+
+      - name: Write local.properties (SDK + Chaquopy Python)
+        run: |
+          {
+            echo "sdk.dir=$ANDROID_HOME"
+            echo "CHAQUOPY_BUILD_PYTHON=$(which python3.11)"
+          } > extera/local.properties
+          cat extera/local.properties
+
+      - name: Decode signing keystore
+        env:
+          AMINGRAM_KEYSTORE_B64: ${{ secrets.AMINGRAM_KEYSTORE_B64 }}
+        run: |
+          printf '%s' "$AMINGRAM_KEYSTORE_B64" | base64 -d > extera/TMessagesProj/release.keystore
+          test -s extera/TMessagesProj/release.keystore
+          ls -l extera/TMessagesProj/release.keystore
+
+      - name: Build release APK (arm64-v8a)
+        working-directory: extera
+        env:
+          NATIVE_TARGET: arm64-v8a
+          KEYSTORE_PASS: ${{ secrets.AMINGRAM_KEYSTORE_PASSWORD }}
+          ALIAS_NAME: ${{ secrets.AMINGRAM_KEY_ALIAS }}
+          ALIAS_PASS: ${{ secrets.AMINGRAM_KEY_PASSWORD }}
+          TELEGRAM_APP_ID: ${{ secrets.API_ID }}
+          TELEGRAM_APP_HASH: ${{ secrets.API_HASH }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          chmod +x gradlew
+          ./gradlew :TMessagesProj:assembleRelease --stacktrace 2>&1 | tee ../build.log
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: warn
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AminGram-13.4.6-apk
+          path: extera/TMessagesProj/build/outputs/apk/release/*.apk
+          if-no-files-found: error
