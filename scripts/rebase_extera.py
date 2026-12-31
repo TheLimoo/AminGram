@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""AminGram rebase onto real exteraGram v13.2.2.
+"""AminGram rebase onto real exteraGram 13.5.0.
 
 Runs on the GitHub Actions runner. Working directory must be the AminGram
-checkout root (branch extera-base), which holds patches/, TMessagesProj/
+checkout root (branch extera-13.5.0), which holds patches/, TMessagesProj/
 (the overlay) and this script.
 
 Steps:
-  1. Clone exteraGram tag v13.2.2 (recursive, shallow submodules) into extera/.
+  1. Clone exteraGram main pinned 216aa7de (13.5.0, recursive, shallow
+     submodules) into extera/.
   2. Rebrand gradle.properties: APP_PACKAGE -> org.telegram.amingram,
-     APP_VERSION_CODE 7303 -> 7304 (so the APK installs over .76, code 73039).
+     APP_VERSION_CODE stays 7494 (versionCode 7494*10+9=74949, installs
+     over 73049).
   3. Copy the selective AminGram overlay into extera/TMessagesProj.
   4. Apply the keeper patches HUNK BY HUNK (a patch whose TranslateController
      hunks fail still lands its MessagesController/UserConfig/... hunks).
@@ -84,8 +86,15 @@ def warn(msg):
     WARNINGS.append(msg)
 
 
+def annotate_error(msg):
+    esc = (str(msg).replace("%", "%25").replace("\r", "%0D")
+           .replace("\n", "%0A"))
+    print(f"::error title=rebase::{esc[:900]}", flush=True)
+
+
 def fail(msg):
     log("FAIL", msg)
+    annotate_error(msg)
     FAILURES.append(msg)
 
 
@@ -464,12 +473,35 @@ def grep_count(root, pattern, suffixes=(".java", ".kt")):
 # --------------------------------------------------------------------------
 
 def step_clone():
-    info("== step 1: clone exteraGram v13.2.2 ==")
+    info("== step 1: clone exteraGram 13.5.0 pinned main ==")
     if EXTERA.exists():
         shutil.rmtree(EXTERA)
-    run(["git", "clone", "--depth", "1", "--branch", "v13.2.2",
-         "--recursive", "--shallow-submodules",
-         "https://github.com/exteraSquad/exteraGram.git", "extera"], cwd=ROOT)
+    # Pinned main HEAD verified 2027-01-01 (13.5.0, APP_VERSION_CODE=7494;
+    # release v13.5.0 plus same-day fixes). Shallow fetch of the exact SHA
+    # with retries (full-history clone failed mid-transfer in exteraless CI).
+    sha = "216aa7de4398173b2b7e484e08aba1a81300f521"
+    EXTERA.mkdir(parents=True)
+    run(["git", "init", "-q"], cwd=EXTERA)
+    run(["git", "remote", "add", "origin",
+         "https://github.com/exteraSquad/exteraGram.git"], cwd=EXTERA)
+    ok = False
+    for attempt in range(3):
+        r = run(["git", "fetch", "--depth", "1", "origin", sha],
+                cwd=EXTERA, check=False)
+        if r.returncode == 0:
+            ok = True
+            break
+        warn(f"fetch attempt {attempt + 1} failed; retrying")
+    if not ok:
+        fail("could not fetch pinned exteraGram SHA")
+        return
+    run(["git", "checkout", "-q", "FETCH_HEAD"], cwd=EXTERA)
+    r = run(["git", "submodule", "update", "--init", "--recursive",
+             "--depth", "1"], cwd=EXTERA, check=False)
+    if r.returncode != 0:
+        warn("shallow submodule update failed; retrying full")
+        run(["git", "submodule", "update", "--init", "--recursive"],
+            cwd=EXTERA, check=False)
     for sub in ("TMessagesProj/lib/jlatexmath/jlatexmath",
                 "TMessagesProj_Modules/media"):
         if not (EXTERA / sub).exists():
@@ -502,13 +534,12 @@ def step_gradle_properties():
         return
     t = t.replace("APP_PACKAGE=com.exteragram.messenger",
                   "APP_PACKAGE=org.telegram.amingram", 1)
-    if "APP_VERSION_CODE=7303" not in t:
-        fail("gradle.properties: APP_VERSION_CODE=7303 not found")
+    if "APP_VERSION_CODE=7494" not in t or "APP_VERSION_NAME=13.5.0" not in t:
+        fail("gradle.properties: expected 13.5.0 / APP_VERSION_CODE=7494")
         return
-    t = t.replace("APP_VERSION_CODE=7303", "APP_VERSION_CODE=7304", 1)
     write(p, t)
-    info("APP_PACKAGE=org.telegram.amingram, APP_VERSION_CODE=7304 "
-         "(versionCode 7304*10+9 = 73049)")
+    info("APP_PACKAGE=org.telegram.amingram, APP_VERSION_CODE=7494 "
+         "(versionCode 7494*10+9 = 74949, installs over 73049)")
 
 
 # --------------------------------------------------------------------------
@@ -1735,8 +1766,106 @@ def check_no_duplicate_cases(path):
             labels[lb] = line_no
 
 
+PARSE_CHECK_JAVA = r"""
+import com.sun.source.util.JavacTask;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.*;
+import javax.tools.*;
+
+public class ParseCheck {
+    public static void main(String[] args) throws Exception {
+        List<Path> files = new ArrayList<>();
+        try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
+            String ln;
+            while ((ln = br.readLine()) != null) {
+                if (!ln.isBlank()) files.add(Path.of(ln.trim()));
+            }
+        }
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        if (compiler == null) {
+            System.out.println("NO-COMPILER");
+            return;
+        }
+        DiagnosticCollector<JavaFileObject> diags =
+            new DiagnosticCollector<>();
+        int errors = 0;
+        try (StandardJavaFileManager fm = compiler.getStandardFileManager(
+                diags, Locale.ROOT, StandardCharsets.UTF_8)) {
+            Iterable<? extends JavaFileObject> units =
+                fm.getJavaFileObjectsFromPaths(files);
+            JavacTask task = (JavacTask) compiler.getTask(
+                null, fm, diags,
+                List.of("-proc:none", "-encoding", "UTF-8"),
+                null, units);
+            task.parse();
+        }
+        for (Diagnostic<? extends JavaFileObject> d
+                : diags.getDiagnostics()) {
+            if (d.getKind() != Diagnostic.Kind.ERROR) continue;
+            errors++;
+            String src = d.getSource() == null ? "?"
+                : d.getSource().getName();
+            String msg = d.getMessage(Locale.ROOT)
+                .replaceAll("\\s+", " ");
+            System.out.println(src + ":" + d.getLineNumber()
+                + ": " + msg);
+        }
+        System.out.println("PARSE-ERRORS " + errors);
+    }
+}
+"""
+
+
+def check_java_syntax():
+    """Parse every .java under SRC with the JDK parser (syntax only, no
+    symbol resolution) and fail with file:line annotations.
+
+    Run 52983932867 (c6504be) passed the rebase, then the Gradle build
+    failed with 10 syntax-error annotations whose file/line GitHub
+    stripped (path ".github"), and the build log itself needs sign-in --
+    so the mangled file was unidentifiable from outside. Upstream
+    compiles, so any parse error here is our own edit mangling a file;
+    catching it in the rebase step surfaces it in ~3 min with the exact
+    location instead of after a 19-min build with no location."""
+    java_bin = shutil.which("java")
+    if not java_bin:
+        warn("java not on PATH; Java syntax check skipped")
+        return
+    files = sorted(str(p) for p in SRC.rglob("*.java"))
+    info(f"  syntax-parsing {len(files)} .java files (JDK parser)")
+    errors = []
+    with tempfile.TemporaryDirectory() as td:
+        src_file = Path(td) / "ParseCheck.java"
+        src_file.write_text(PARSE_CHECK_JAVA, encoding="utf-8")
+        for i in range(0, len(files), 250):
+            batch = files[i:i + 250]
+            r = subprocess.run(
+                [java_bin, str(src_file)],
+                input="\n".join(batch) + "\n",
+                capture_output=True, text=True, timeout=900)
+            for ln in (r.stdout or "").splitlines():
+                if ln.startswith("PARSE-ERRORS") or ln == "NO-COMPILER":
+                    continue
+                # strip the runner-absolute prefix up to extera/
+                errors.append(ln.split("/extera/", 1)[-1])
+            if r.returncode != 0 and not errors:
+                warn(f"syntax checker batch {i // 250} exited "
+                     f"{r.returncode}: {(r.stderr or '')[-300:]}")
+    if errors:
+        for e in errors[:50]:
+            info(f"  SYNTAX {e}")
+        fail(f"Java syntax errors ({len(errors)}): "
+             + " | ".join(errors[:5]))
+    else:
+        info("  verified: all .java files parse cleanly")
+
+
 def step_verify():
     info("== step 12: final verification ==")
+    check_java_syntax()
     checks = [
         ("exteraless package refs in src", TM / "src", r"app\.exteraless\."),
         ("ai package refs in src", TM / "src",
@@ -1818,8 +1947,8 @@ def step_verify():
     gp = read(EXTERA / "gradle.properties")
     if "APP_PACKAGE=org.telegram.amingram" not in gp:
         fail("gradle.properties: APP_PACKAGE is not org.telegram.amingram")
-    if "APP_VERSION_CODE=7304" not in gp:
-        fail("gradle.properties: APP_VERSION_CODE is not 7304")
+    if "APP_VERSION_CODE=7494" not in gp:
+        fail("gradle.properties: APP_VERSION_CODE is not 7494")
     gs = json.loads(read(TM / "google-services.json"))
     pkgs = {c.get("client_info", {}).get("android_client_info", {}).get(
         "package_name") for c in gs.get("client", [])}
@@ -1829,12 +1958,139 @@ def step_verify():
         info("  verified: gradle.properties + google-services.json")
 
 
+BUILD_ANNOTATION_HOOK = r"""
+
+// AminGram rebase: surface compiler errors as GitHub annotations.
+// The workflow cannot carry an annotate step (GitHub App has no
+// workflows permission) and build logs/artifacts need sign-in, but
+// annotations are readable via the public API. The build step tees
+// Gradle output to ../build.log; on failure, re-print the first
+// compiler error lines (with symbol/location detail) from it.
+// ::warning, NOT ::error: GitHub caps error annotations at 10 per
+// step and javac fills that cap first (run 53021022281), dropping
+// these; the warning cap is separate.
+gradle.buildFinished { result ->
+    if (result.failure != null) {
+        try {
+            def logFile = new File(rootDir.parentFile, 'build.log')
+            if (logFile.exists()) {
+                def lines = logFile.readLines('UTF-8')
+                def seen = new HashSet()
+                int shown = 0
+                for (int i = 0; i < lines.size() && shown < 9; i++) {
+                    def ln = lines[i]
+                    if (ln.contains('error:') || ln.startsWith('e: ')) {
+                        def detail = ln.trim()
+                        for (int j = i + 1; j < Math.min(i + 7, lines.size()); j++) {
+                            def s = lines[j].trim()
+                            if (s.contains('error:') || s.startsWith('e: ')) break
+                            if (s.startsWith('symbol:') || s.startsWith('location:')) {
+                                detail += ' | ' + s
+                            }
+                        }
+                        if (!seen.add(detail)) continue
+                        def esc = detail.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+                        println '::warning title=build::' + esc.take(850)
+                        shown++
+                    }
+                }
+                if (shown == 0) {
+                    println '::warning title=build::build failed; no compiler error lines found in build.log'
+                }
+            } else {
+                println '::warning title=build::build failed; build.log not found next to extera/'
+            }
+        } catch (Exception e) {
+            println '::warning title=build::annotation hook failed: ' + e.message
+        }
+    }
+}
+"""
+
+# Fallback channel for the same diagnostics, in case the buildFinished
+# hook does not run / its output is not parsed (run 53021022281 showed
+# no title=build annotations at all): wrap gradlew so that after the
+# JVM exits non-zero, it re-prints compiler errors from ../build.log
+# as ::warning annotations, then exits with Gradle's code. Whichever
+# channel fires first fills the warning cap; duplicates are dropped.
+GRADLEW_ANNOTATE = r"""
+__amingram_rc=$?
+if [ $__amingram_rc -ne 0 ]; then
+    sleep 2
+    python3 - <<'PYEOF' || true
+import pathlib
+log = pathlib.Path("../build.log")
+if log.is_file():
+    lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+    seen, shown = set(), 0
+    for i, ln in enumerate(lines):
+        if shown >= 9:
+            break
+        if "error:" in ln or ln.startswith("e: "):
+            detail = ln.strip()
+            for s in lines[i + 1:i + 7]:
+                s = s.strip()
+                if "error:" in s or s.startswith("e: "):
+                    break
+                if s.startswith(("symbol:", "location:")):
+                    detail += " | " + s
+            if detail in seen:
+                continue
+            seen.add(detail)
+            esc = detail.replace("%", "%25").replace("\r", "%0D")
+            print("::warning title=build::" + esc[:850], flush=True)
+            shown += 1
+    if shown == 0:
+        print("::warning title=build::build failed; gradlew wrapper "
+              "found no compiler error lines in build.log", flush=True)
+else:
+    print("::warning title=build::build failed; gradlew wrapper "
+          "found no build.log next to extera/", flush=True)
+PYEOF
+fi
+exit $__amingram_rc
+"""
+
+
+def step_build_annotations():
+    info("== step 13: Gradle build-error annotation hook ==")
+    bg = EXTERA / "build.gradle"
+    if not bg.is_file():
+        fail("extera/build.gradle not found for annotation hook")
+        return
+    t = read(bg)
+    if "AminGram rebase: surface compiler errors" in t:
+        info("  annotation hook already present")
+    else:
+        write(bg, t.rstrip("\n") + "\n" + BUILD_ANNOTATION_HOOK)
+        info("  annotation hook appended to extera/build.gradle")
+    # gradlew fallback: drop the final `exec` so the wrapper shell
+    # survives the JVM and can annotate from ../build.log itself.
+    gw = EXTERA / "gradlew"
+    if not gw.is_file():
+        warn("extera/gradlew not found; annotation fallback skipped")
+        return
+    g = read(gw)
+    if "__amingram_rc" in g:
+        info("  gradlew annotation wrapper already present")
+        return
+    lines = g.splitlines()
+    for i in range(len(lines) - 1, -1, -1):
+        if lines[i].startswith('exec "$JAVACMD"'):
+            lines[i] = lines[i][len("exec "):]
+            write(gw, "\n".join(lines) + "\n" + GRADLEW_ANNOTATE)
+            info("  gradlew wrapped for build-error annotations")
+            return
+    warn("gradlew exec line not found; annotation fallback skipped")
+
+
+
 def main():
     steps = [step_clone, step_gradle_properties, step_overlay,
              step_amin_option_ids, step_patches,
              step_settings_rows, step_hub, step_ai_delete, step_freetranslate,
              step_speedboost, step_rebrand_strings, step_google_services,
-             step_missing_strings, step_verify]
+             step_missing_strings, step_verify, step_build_annotations]
     for fn in steps:
         try:
             fn()
@@ -1854,10 +2110,13 @@ def main():
     for f in FAILURES:
         print(f"  FAIL: {f}")
     if FAILURES:
+        annotate_error(
+            f"REBASE FAILED failures={len(FAILURES)}: "
+            + " || ".join(FAILURES[:5]))
         print("REBASE FAILED — fix the failures above and re-run.")
         sys.exit(1)
     print("REBASE OK — extera/ is ready to build.")
-    print("  package org.telegram.amingram, versionCode 73049, "
+    print("  package org.telegram.amingram, versionCode 74949, "
           "task :TMessagesProj:assembleFullAfatRelease")
 
 
