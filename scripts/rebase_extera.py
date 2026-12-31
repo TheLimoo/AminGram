@@ -93,8 +93,10 @@ def annotate_error(msg):
 
 
 def fail(msg):
+    # No per-failure annotation: GitHub caps error annotations at 10 per
+    # step, which hid later failures (run 53040541581). main() emits the
+    # full failure list as chunked ::warning annotations instead.
     log("FAIL", msg)
-    annotate_error(msg)
     FAILURES.append(msg)
 
 
@@ -392,6 +394,11 @@ def delete_case_block(text, case_substr, max_lines=60):
     lines = text.split("\n")
     for i, ln in enumerate(lines):
         if ln.strip().startswith("case ") and case_substr in ln:
+            if "->" in ln and ln.strip().endswith(";") and "{" not in ln:
+                # arrow case with a single-statement body on one line
+                # (PreferencesUtils findBackupItem in 13.5.0): delete just
+                # this line; a break/return scan would eat following cases.
+                return "\n".join(lines[:i] + lines[i + 1:]), True
             brace = ln.find("{")
             if brace != -1:
                 # offset of the `{` in the full text
@@ -1121,10 +1128,17 @@ def step_ai_delete():
     t = read(p)
     t, n = delete_import_lines(t, [AI_PKG])
     info(f"  AIEditorAlert: removed {n} ai imports")
-    t, ok = replace_if_else_with_else(t, "TelegramAiReplacement.replacesEditor")
-    info(f"  AIEditorAlert: editor if/else -> server request: {ok}")
-    if not ok:
-        fail("AIEditorAlert: replacesEditor if/else not found")
+    n_editor = 0
+    while True:
+        t, ok = replace_if_else_with_else(
+            t, "TelegramAiReplacement.replacesEditor")
+        if not ok:
+            break
+        n_editor += 1
+    info(f"  AIEditorAlert: editor if/else -> server request: {n_editor}")
+    if n_editor != 2:
+        fail(f"AIEditorAlert: expected 2 replacesEditor if/else blocks "
+             f"(request + requestRich), collapsed {n_editor}")
     old_btn = (
         "        if (errored && aiFallbackFailed) {\n"
         "            button.setText(getString(R.string.TryAgain));\n"
@@ -1271,12 +1285,13 @@ def step_ai_delete():
     if n_chains != 2:
         fail(f"ChatActivityEnterView: expected 2 AI chains, deleted {n_chains}")
     n_gaps = 0
-    while True:
-        t, ok = delete_if_block(
-            t, "AiController.canUseAI() || !AiController.canUseAI()")
-        if not ok:
-            break
-        n_gaps += 1
+    for gap_cond in ("AiController.canUseAI() || !AiController.canUseAI()",
+                     "AiController.canUseAI() || !hidden"):
+        while True:
+            t, ok = delete_if_block(t, gap_cond)
+            if not ok:
+                break
+            n_gaps += 1
     info(f"  ChatActivityEnterView: AI gapView if-blocks deleted: {n_gaps}")
     if n_gaps != 2:
         fail(f"ChatActivityEnterView: expected 2 AI gapView blocks, deleted {n_gaps}")
@@ -1297,13 +1312,13 @@ def step_ai_delete():
     else:
         info("  ChatActivityEnterView: no remaining !AiController.canUseAI()")
     t, ok = delete_method(
-        t, r'^\s*private TL_iv\.RichMessage buildAiRichInsert\(')
+        t, r'^\s*private (?:TL_iv\.RichMessage|TLGen_RichMessage) buildAiRichInsert\(')
     info(f"  ChatActivityEnterView: buildAiRichInsert deleted: {ok}")
     if not ok:
         fail("ChatActivityEnterView: buildAiRichInsert not found")
     t, ok = delete_method(
         t, r'^\s*public void insertAiResponse\(String prompt, '
-           r'CharSequence response, TL_iv\.RichMessage richMessage\)')
+           r'CharSequence response, (?:TL_iv\.RichMessage|TLGen_RichMessage) richMessage\)')
     info(f"  ChatActivityEnterView: insertAiResponse deleted: {ok}")
     if not ok:
         fail("ChatActivityEnterView: insertAiResponse not found")
@@ -1350,7 +1365,10 @@ def step_ai_delete():
         t = t.replace('"feedBottomTab",', '"feedBottomTab"', 1)
         info("  SettingsRegistry: newFeatures trailing comma removed")
     else:
-        fail('SettingsRegistry: "feedBottomTab", not found for comma fix')
+        # 13.5.0 newFeatures ends with "feedNewsSettings" (no trailing
+        # comma, no feedBottomTab/ai entries): nothing to fix. The syntax
+        # check in step_verify catches a real trailing comma.
+        info("  SettingsRegistry: no feedBottomTab comma (13.5.0 shape)")
     write(p, t)
 
     # -- PreferencesUtils.java
@@ -1390,12 +1408,15 @@ def step_ai_delete():
     info(f"  PreferencesUtils: AiConfig.getEditor() line deleted: {n}")
     t, n = delete_lines_with(t, "AiConfig.ensureConfigMigrated();")
     info(f"  PreferencesUtils: AiConfig.ensureConfigMigrated() deleted: {n}")
-    if n != 2:
-        fail(f"PreferencesUtils: expected 2 ensureConfigMigrated lines, deleted {n}")
+    if n != 1:
+        fail(f"PreferencesUtils: expected 1 ensureConfigMigrated line "
+             f"(13.5.0), deleted {n}")
     t, ok = delete_if_block(t, "AiConfig.CONFIG_NAME.equals(config)")
     info(f"  PreferencesUtils: AiConfig roles check deleted: {ok}")
     if not ok:
-        fail("PreferencesUtils: AiConfig.CONFIG_NAME.equals(config) block not found")
+        # 13.5.0 dropped that check; the AiConfig sweep below verifies
+        # no reference survives either way.
+        info("  PreferencesUtils: no AiConfig roles check (13.5.0 shape)")
     t, n = delete_lines_with(t, "OnDeviceAvailability.onModelConfigChanged(null);")
     info(f"  PreferencesUtils: OnDeviceAvailability call deleted: {n}")
     if n != 1:
@@ -1408,6 +1429,61 @@ def step_ai_delete():
     # NOTE: the AI keys left in extraExteraKeys (responseStreaming,
     # temperature, ...) are plain strings in an exclusion list; leaving them
     # is harmless and safer than editing the array.
+
+    # -- AiAlways.java (13.5.0: TelegramAiReplacement branch in request();
+    #    the server request below it is the no-AI path)
+    p = SRC / "java/org/telegram/ui/Components/AiAlways.java"
+    t = read(p)
+    t, n = delete_import_lines(t, [AI_PKG])
+    info(f"  AiAlways: removed {n} ai imports")
+    t, ok = delete_if_block(t, "TelegramAiReplacement.replacesEditor")
+    info(f"  AiAlways: replacesEditor block deleted: {ok}")
+    if not ok:
+        fail("AiAlways: TelegramAiReplacement.replacesEditor block not found")
+    write(p, t)
+
+    # -- RichAIComposeSheet.java (13.5.0: same pattern in onButtonClick)
+    p = SRC / "java/org/telegram/ui/iv/RichAIComposeSheet.java"
+    t = read(p)
+    t, n = delete_import_lines(t, [AI_PKG])
+    info(f"  RichAIComposeSheet: removed {n} ai imports")
+    t, ok = delete_if_block(t, "TelegramAiReplacement.replacesEditor")
+    info(f"  RichAIComposeSheet: replacesEditor block deleted: {ok}")
+    if not ok:
+        fail("RichAIComposeSheet: replacesEditor block not found")
+    while True:
+        t, ok = delete_if_block(t, "aiReplacementCancel")
+        if not ok:
+            break
+        info("  RichAIComposeSheet: aiReplacementCancel block deleted")
+    t, n = delete_lines_with(t, "private Runnable aiReplacementCancel;")
+    info(f"  RichAIComposeSheet: aiReplacementCancel field deleted: {n}")
+    write(p, t)
+
+    # -- MessageMenuPreferencesActivity.kt (13.5.0: Generate toggle row
+    #    gated on AiController.canUseAI(); enum/onClick stay, unreachable)
+    p = SRC / ("java/com/exteragram/messenger/preferences/chats"
+               "/MessageMenuPreferencesActivity.kt")
+    t = read(p)
+    t, n = delete_import_lines(t, [AI_PKG])
+    info(f"  MessageMenuPreferencesActivity: removed {n} ai imports")
+    t, n = delete_statement(t, r"AiController\.canUseAI\(\)")
+    info(f"  MessageMenuPreferencesActivity: Generate row deleted: {n} lines")
+    if n == 0:
+        fail("MessageMenuPreferencesActivity: AiController row not found")
+    write(p, t)
+
+    # -- MessageMenuPreviewCell.java (13.5.0: Generate preview entry)
+    p = SRC / ("java/com/exteragram/messenger/preferences/chats"
+               "/components/MessageMenuPreviewCell.java")
+    t = read(p)
+    t, n = delete_import_lines(t, [AI_PKG])
+    info(f"  MessageMenuPreviewCell: removed {n} ai imports")
+    t, ok = delete_if_block(t, "AiController.canUseAI()")
+    info(f"  MessageMenuPreviewCell: Generate entry block deleted: {ok}")
+    if not ok:
+        fail("MessageMenuPreviewCell: AiController.canUseAI() block not found")
+    write(p, t)
 
     # -- verification: no ai-package reference may survive anywhere in src.
     for pat in (r"com\.exteragram\.messenger\.ai\.",
@@ -2117,9 +2193,20 @@ def main():
     for f in FAILURES:
         print(f"  FAIL: {f}")
     if FAILURES:
-        annotate_error(
-            f"REBASE FAILED failures={len(FAILURES)}: "
-            + " || ".join(FAILURES[:5]))
+        # Chunked ::warning annotations (separate cap from ::error):
+        # every failure, truncated, so none is hidden by the 10-cap.
+        items = [f[:240] for f in FAILURES]
+        chunk = f"REBASE FAILED failures={len(FAILURES)}: "
+        for it in items:
+            if len(chunk) + len(it) + 4 > 850:
+                print("::warning title=rebase-fail::"
+                      + chunk.replace("%", "%25").replace("\n", "%0A"),
+                      flush=True)
+                chunk = "REBASE FAILED (cont): "
+            chunk += it + " || "
+        print("::warning title=rebase-fail::"
+              + chunk.replace("%", "%25").replace("\n", "%0A"),
+              flush=True)
         print("REBASE FAILED — fix the failures above and re-run.")
         sys.exit(1)
     print("REBASE OK — extera/ is ready to build.")
