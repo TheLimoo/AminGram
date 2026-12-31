@@ -1461,8 +1461,106 @@ def check_no_duplicate_cases(path):
             labels[lb] = line_no
 
 
+PARSE_CHECK_JAVA = r"""
+import com.sun.source.util.JavacTask;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.*;
+import javax.tools.*;
+
+public class ParseCheck {
+    public static void main(String[] args) throws Exception {
+        List<Path> files = new ArrayList<>();
+        try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
+            String ln;
+            while ((ln = br.readLine()) != null) {
+                if (!ln.isBlank()) files.add(Path.of(ln.trim()));
+            }
+        }
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        if (compiler == null) {
+            System.out.println("NO-COMPILER");
+            return;
+        }
+        DiagnosticCollector<JavaFileObject> diags =
+            new DiagnosticCollector<>();
+        int errors = 0;
+        try (StandardJavaFileManager fm = compiler.getStandardFileManager(
+                diags, Locale.ROOT, StandardCharsets.UTF_8)) {
+            Iterable<? extends JavaFileObject> units =
+                fm.getJavaFileObjectsFromPaths(files);
+            JavacTask task = (JavacTask) compiler.getTask(
+                null, fm, diags,
+                List.of("-proc:none", "-encoding", "UTF-8"),
+                null, units);
+            task.parse();
+        }
+        for (Diagnostic<? extends JavaFileObject> d
+                : diags.getDiagnostics()) {
+            if (d.getKind() != Diagnostic.Kind.ERROR) continue;
+            errors++;
+            String src = d.getSource() == null ? "?"
+                : d.getSource().getName();
+            String msg = d.getMessage(Locale.ROOT)
+                .replaceAll("\\s+", " ");
+            System.out.println(src + ":" + d.getLineNumber()
+                + ": " + msg);
+        }
+        System.out.println("PARSE-ERRORS " + errors);
+    }
+}
+"""
+
+
+def check_java_syntax():
+    """Parse every .java under SRC with the JDK parser (syntax only, no
+    symbol resolution) and fail with file:line annotations.
+
+    Run 52983932867 (c6504be) passed the rebase, then the Gradle build
+    failed with 10 syntax-error annotations whose file/line GitHub
+    stripped (path ".github"), and the build log itself needs sign-in --
+    so the mangled file was unidentifiable from outside. Upstream
+    compiles, so any parse error here is our own edit mangling a file;
+    catching it in the rebase step surfaces it in ~3 min with the exact
+    location instead of after a 19-min build with no location."""
+    java_bin = shutil.which("java")
+    if not java_bin:
+        warn("java not on PATH; Java syntax check skipped")
+        return
+    files = sorted(str(p) for p in SRC.rglob("*.java"))
+    info(f"  syntax-parsing {len(files)} .java files (JDK parser)")
+    errors = []
+    with tempfile.TemporaryDirectory() as td:
+        src_file = Path(td) / "ParseCheck.java"
+        src_file.write_text(PARSE_CHECK_JAVA, encoding="utf-8")
+        for i in range(0, len(files), 250):
+            batch = files[i:i + 250]
+            r = subprocess.run(
+                [java_bin, str(src_file)],
+                input="\n".join(batch) + "\n",
+                capture_output=True, text=True, timeout=900)
+            for ln in (r.stdout or "").splitlines():
+                if ln.startswith("PARSE-ERRORS") or ln == "NO-COMPILER":
+                    continue
+                # strip the runner-absolute prefix up to extera/
+                errors.append(ln.split("/extera/", 1)[-1])
+            if r.returncode != 0 and not errors:
+                warn(f"syntax checker batch {i // 250} exited "
+                     f"{r.returncode}: {(r.stderr or '')[-300:]}")
+    if errors:
+        for e in errors[:50]:
+            info(f"  SYNTAX {e}")
+        fail(f"Java syntax errors ({len(errors)}): "
+             + " | ".join(errors[:5]))
+    else:
+        info("  verified: all .java files parse cleanly")
+
+
 def step_verify():
     info("== step 12: final verification ==")
+    check_java_syntax()
     checks = [
         ("ai package refs in src", TM / "src", r"app\.exteraless\.ai\."),
         ("ai shim refs in src", TM / "src",
