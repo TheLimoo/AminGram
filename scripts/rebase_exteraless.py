@@ -1006,7 +1006,10 @@ def step_ai_delete():
         else:
             fail(f"AI dir not found (expected to delete): {rel}")
     for rel in ("java/app/exteraless/settings/OpenExteraAiHubActivity.java",
-                "java/app/exteraless/plugins/ui/components/PluginAiReview.java"):
+                "java/app/exteraless/plugins/ui/components/PluginAiReview.java",
+                # PluginReviewTools implements ai.network.ToolHandler and is
+                # only used by PluginAiReview (run 52935607598 leftovers).
+                "java/app/exteraless/plugins/ui/components/PluginReviewTools.java"):
         f = SRC / rel
         if f.is_file():
             f.unlink()
@@ -1135,6 +1138,20 @@ def step_ai_delete():
     edit("java/app/exteraless/plugins/ui/PluginInstallBottomSheet.java",
          fn_install)
 
+    # ChatActivity: lazy AI client field + getClient() getter (new in
+    # 13.4.6; run 52935607598 leftovers). No other aiClient use in the
+    # file, and callers lived in the deleted AI package.
+    def fn_chat_activity(t, rel):
+        t, n1 = delete_lines_with(
+            t, "private app.exteraless.ai.network.Client aiClient;")
+        t, ok = delete_method(
+            t, r'^\s*public app\.exteraless\.ai\.network\.Client getClient\(\)')
+        info(f"  ChatActivity: aiClient field-{n1} getClient deleted={ok}")
+        if n1 != 1 or not ok:
+            fail(f"ChatActivity: aiClient field={n1} getClient={ok}")
+        return t
+    edit("java/org/telegram/ui/ChatActivity.java", fn_chat_activity)
+
     # ClassAliases (+ python mirror): string-only alias entries for the
     # deleted AI classes -- remove lines so plugins cannot resolve them.
     for rel in ("java/app/exteraless/plugins/ClassAliases.java",
@@ -1151,7 +1168,8 @@ def step_ai_delete():
     # (imports only are auto-removed; anything else fails verification).
     for pat in (r"app\.exteraless\.ai\.", r"com\.exteragram\.messenger\.ai\.",
                 r"TelegramAiReplacement", r"AiSettingsActivity",
-                r"OpenExteraAiHubActivity", r"PluginAiReview"):
+                r"OpenExteraAiHubActivity", r"PluginAiReview",
+                r"PluginReviewTools"):
         hits = grep_count(TM / "src", pat, suffixes=(".java", ".kt", ".py"))
         # amin overlay may mention AI in comments/strings -- only fail
         # outside amin tree
