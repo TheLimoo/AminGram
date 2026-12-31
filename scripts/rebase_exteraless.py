@@ -42,6 +42,11 @@ Steps:
      (base client com.exteraless.app).
  11. Auto-extract missing R.string.* for amin code. Fail if nowhere.
  12. Fail-fast verification before the build.
+ 13. Append a Gradle buildFinished hook to extera/build.gradle that
+     re-prints compiler errors from ../build.log as ::error annotations
+     (the workflow's own annotate step cannot be pushed -- GitHub App
+     has no workflows permission -- and build logs need sign-in, while
+     annotations are readable via the public API).
 
 No secrets are read or written by this script.
 """
@@ -997,6 +1002,28 @@ AI_MARKERS = ["app.exteraless.ai.", "com.exteragram.messenger.ai.",
 
 def step_ai_delete():
     info("== step 6: FULL built-in AI delete ==")
+    # Record distinctive deleted class names + AI string names BEFORE
+    # deleting, so the sweep at the end of this step can name any
+    # dangling reference (javac 'cannot find symbol' in the build,
+    # whose file/line GitHub strips from annotations -- run
+    # 53012326647: 10 such errors, unidentifiable from outside).
+    # Generic names (Client, Message, Provider...) are excluded: they
+    # legitimately occur all over the tree for other classes.
+    deleted_classes = set()
+    for rel in ("java/app/exteraless/ai",
+                "java/com/exteragram/messenger/ai"):
+        d = SRC / rel
+        if d.is_dir():
+            for f in d.rglob("*"):
+                if f.suffix in (".java", ".kt"):
+                    deleted_classes.add(f.stem)
+    deleted_strings = set()
+    for f in (SRC / "res").rglob("strings_oe_ai.xml"):
+        try:
+            deleted_strings.update(
+                re.findall(r'name="([^"]+)"', read(f)))
+        except Exception:
+            pass
     for rel in ("java/app/exteraless/ai",
                 "java/com/exteragram/messenger/ai"):
         d = SRC / rel
@@ -1011,6 +1038,7 @@ def step_ai_delete():
                 # only used by PluginAiReview (run 52935607598 leftovers).
                 "java/app/exteraless/plugins/ui/components/PluginReviewTools.java"):
         f = SRC / rel
+        deleted_classes.add(f.stem)
         if f.is_file():
             f.unlink()
             info(f"  deleted {rel}")
@@ -1020,7 +1048,9 @@ def step_ai_delete():
     n = 0
     for f in (SRC / "res").rglob("strings_oe_ai.xml"):
         f.unlink(); n += 1
-    info(f"  deleted {n} strings_oe_ai.xml locale files")
+    info(f"  deleted {n} strings_oe_ai.xml locale files "
+         f"({len(deleted_strings)} string names, "
+         f"{len(deleted_classes)} deleted classes recorded)")
 
     def edit(rel, fn):
         f = SRC / rel
@@ -1199,6 +1229,65 @@ def step_ai_delete():
             fail(f"AI delete left {pat}: {hits[:5]}")
         else:
             info(f"  verified: no {pat} in src (outside amin/)")
+
+    # Dangling references to deleted AI classes / strings by bare name
+    # (same-package or static-import uses the package sweep above
+    # cannot see). Distinctive names only, comment lines ignored.
+    distinctive = sorted(
+        c for c in deleted_classes
+        if "Ai" in c or "AI" in c or c in (
+            "TelegramAiReplacement", "PluginAiReview",
+            "PluginReviewTools", "ToolHandler", "GenerationCallback",
+            "ReasoningFilter", "ModelsCatalog", "ResponseAlert",
+            "GenerateFromMessageBottomSheet", "OpenExteraAiHubActivity"))
+    # AI strings still defined elsewhere are fine to reference.
+    defined_strings = set()
+    for xml in (SRC / "res").rglob("*.xml"):
+        if "values" not in str(xml):
+            continue
+        try:
+            defined_strings.update(
+                re.findall(r'name="([^"]+)"', read(xml)))
+        except Exception:
+            pass
+    gone_strings = sorted(deleted_strings - defined_strings)
+    info(f"  dangling-ref sweep: {len(distinctive)} class names, "
+         f"{len(gone_strings)} deleted-only string names")
+    dangling = []
+    class_rx = (re.compile(r"\b(" + "|".join(map(re.escape, distinctive))
+                           + r")\b") if distinctive else None)
+    string_rx = (re.compile(r"R\.string\.("
+                            + "|".join(map(re.escape, gone_strings))
+                            + r")\b") if gone_strings else None)
+    for dirpath, _dirs, files in os.walk(TM / "src"):
+        for fname in files:
+            if not fname.endswith((".java", ".kt")):
+                continue
+            p = Path(dirpath) / fname
+            if "/amin/" in str(p):
+                continue
+            try:
+                lines = read(p).split("\n")
+            except Exception:
+                continue
+            for i, ln in enumerate(lines, 1):
+                code = ln.split("//", 1)[0]
+                if not code.strip() or code.strip().startswith("*"):
+                    continue
+                for rx in (class_rx, string_rx):
+                    if rx is None:
+                        continue
+                    m = rx.search(code)
+                    if m:
+                        dangling.append(
+                            f"{p.relative_to(TM)}:{i}: {m.group(1)}")
+    if dangling:
+        for d in dangling[:50]:
+            info(f"  DANGLING {d}")
+        fail(f"AI delete left {len(dangling)} dangling refs: "
+             + " | ".join(dangling[:5]))
+    else:
+        info("  verified: no dangling AI class/string refs in src")
 
 
 # --------------------------------------------------------------------------
@@ -1673,12 +1762,70 @@ def step_verify():
         info("  verified: gradle.properties + google-services.json")
 
 
+BUILD_ANNOTATION_HOOK = r"""
+
+// AminGram rebase: surface compiler errors as GitHub annotations.
+// The workflow cannot carry an annotate step (GitHub App has no
+// workflows permission) and build logs/artifacts need sign-in, but
+// ::error annotations are readable via the public API. The build
+// step tees Gradle output to ../build.log; on failure, re-print the
+// first compiler error lines (with symbol/location detail) from it.
+gradle.buildFinished { result ->
+    if (result.failure != null) {
+        try {
+            def logFile = new File(rootDir.parentFile, 'build.log')
+            if (logFile.exists()) {
+                def lines = logFile.readLines('UTF-8')
+                int shown = 0
+                for (int i = 0; i < lines.size() && shown < 8; i++) {
+                    def ln = lines[i]
+                    if (ln.contains('error:') || ln.startsWith('e: ')) {
+                        def detail = ln.trim()
+                        for (int j = i + 1; j < Math.min(i + 7, lines.size()); j++) {
+                            def s = lines[j].trim()
+                            if (s.startsWith('symbol:') || s.startsWith('location:')) {
+                                detail += ' | ' + s
+                            }
+                        }
+                        def esc = detail.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+                        println '::error title=build::' + esc.take(850)
+                        shown++
+                    }
+                }
+                if (shown == 0) {
+                    println '::error title=build::build failed; no compiler error lines found in build.log'
+                }
+            } else {
+                println '::error title=build::build failed; build.log not found next to extera/'
+            }
+        } catch (Exception e) {
+            println '::error title=build::annotation hook failed: ' + e.message
+        }
+    }
+}
+"""
+
+
+def step_build_annotations():
+    info("== step 13: Gradle build-error annotation hook ==")
+    bg = EXTERA / "build.gradle"
+    if not bg.is_file():
+        fail("extera/build.gradle not found for annotation hook")
+        return
+    t = read(bg)
+    if "AminGram rebase: surface compiler errors" in t:
+        info("  annotation hook already present")
+        return
+    write(bg, t.rstrip("\n") + "\n" + BUILD_ANNOTATION_HOOK)
+    info("  annotation hook appended to extera/build.gradle")
+
+
 def main():
     steps = [step_clone, step_gradle_properties, step_overlay,
              step_amin_option_ids, step_patches,
              step_settings_rows, step_hub, step_ai_delete, step_freetranslate,
              step_speedboost, step_rebrand_strings, step_google_services,
-             step_missing_strings, step_verify]
+             step_missing_strings, step_verify, step_build_annotations]
     for fn in steps:
         try:
             fn()
