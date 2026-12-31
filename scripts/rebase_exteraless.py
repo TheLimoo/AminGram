@@ -1139,16 +1139,24 @@ def step_ai_delete():
          fn_install)
 
     # ChatActivity: lazy AI client field + getClient() getter (new in
-    # 13.4.6; run 52935607598 leftovers). No other aiClient use in the
-    # file, and callers lived in the deleted AI package.
+    # 13.4.6; run 52935607598 leftovers), plus the Ask-AI message-menu
+    # entry and its handler (run 52945609570 leftovers: AiResponseSheet
+    # .show in processSelectedOption, AiController.canUseAI gate adding
+    # oebtn_ask_ai to the menu). Callers lived in the deleted AI package.
     def fn_chat_activity(t, rel):
         t, n1 = delete_lines_with(
             t, "private app.exteraless.ai.network.Client aiClient;")
         t, ok = delete_method(
             t, r'^\s*public app\.exteraless\.ai\.network\.Client getClient\(\)')
-        info(f"  ChatActivity: aiClient field-{n1} getClient deleted={ok}")
-        if n1 != 1 or not ok:
-            fail(f"ChatActivity: aiClient field={n1} getClient={ok}")
+        t, n2 = delete_lines_with(
+            t, "private final static int oebtn_ask_ai = 2040;")
+        t, ok2 = delete_if_block(t, "option == oebtn_ask_ai")
+        t, ok3 = delete_if_block(t, "AiController.canUseAI")
+        info(f"  ChatActivity: aiClient field-{n1} getClient deleted={ok} "
+             f"oebtn_ask_ai const-{n2} handler-if={ok2} menu-if={ok3}")
+        if n1 != 1 or not ok or n2 != 1 or not ok2 or not ok3:
+            fail(f"ChatActivity: aiClient field={n1} getClient={ok} "
+                 f"oebtn_ask_ai const={n2} handler-if={ok2} menu-if={ok3}")
         return t
     edit("java/org/telegram/ui/ChatActivity.java", fn_chat_activity)
 
@@ -1169,7 +1177,7 @@ def step_ai_delete():
     for pat in (r"app\.exteraless\.ai\.", r"com\.exteragram\.messenger\.ai\.",
                 r"TelegramAiReplacement", r"AiSettingsActivity",
                 r"OpenExteraAiHubActivity", r"PluginAiReview",
-                r"PluginReviewTools"):
+                r"PluginReviewTools", r"oebtn_ask_ai"):
         hits = grep_count(TM / "src", pat, suffixes=(".java", ".kt", ".py"))
         # amin overlay may mention AI in comments/strings -- only fail
         # outside amin tree
