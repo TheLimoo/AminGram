@@ -1058,8 +1058,7 @@ def step_ai_delete():
             if not ok:
                 fail(f"{rel}: TelegramAiReplacement if/else not found")
             # cancel fields/assignments left dangling
-            for marker in ("aiReplacementCancel", "aiFallbackCancel",
-                           "aiFallbackFailed"):
+            for marker in ("aiReplacementCancel", "aiFallbackCancel"):
                 while True:
                     t2, ok2 = delete_if_block(t, marker)
                     if not ok2:
@@ -1069,6 +1068,20 @@ def step_ai_delete():
                          if not (marker in ln and "(" not in ln
                                  and ln.strip().endswith(";"))]
                 t = "\n".join(lines)
+            # aiFallbackFailed is only ever set inside the deleted AI
+            # branch, so it is always false. Do NOT delete_if_block it:
+            # in AIEditorAlert.updateButton it heads an if/else-if/else
+            # chain and deleting the first block also eats the
+            # "} else if (errored) {" line, orphaning that body
+            # (run 53002887572: 14 syntax errors in AIEditorAlert.java).
+            # Neutralize the condition, drop field + assignments.
+            t = t.replace("(errored && aiFallbackFailed)", "(false)")
+            lines = [ln for ln in t.split("\n")
+                     if not ("aiFallbackFailed" in ln and "(" not in ln
+                             and ln.strip().endswith(";"))]
+            t = "\n".join(lines)
+            if "aiFallbackFailed" in t:
+                fail(f"{rel}: aiFallbackFailed still present after cleanup")
             return t
         edit(rel, fn)
 
