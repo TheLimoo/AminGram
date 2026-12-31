@@ -84,8 +84,17 @@ def warn(msg):
     WARNINGS.append(msg)
 
 
+def annotate_error(msg):
+    # GitHub workflow command: surfaces as a check-run annotation, readable
+    # via the public API without sign-in (job logs/artifacts are not).
+    esc = (str(msg).replace("%", "%25").replace("\r", "%0D")
+           .replace("\n", "%0A"))
+    print(f"::error title=rebase::{esc[:900]}", flush=True)
+
+
 def fail(msg):
     log("FAIL", msg)
+    annotate_error(msg)
     FAILURES.append(msg)
 
 
@@ -96,6 +105,9 @@ def run(cmd, cwd=None, check=True):
     if r.returncode != 0:
         log("CMD-OUT", (r.stdout or "").strip()[-2000:])
         log("CMD-ERR", (r.stderr or "").strip()[-2000:])
+        annotate_error(
+            f"cmd failed ({r.returncode}): {' '.join(map(str, cmd))} :: "
+            + (r.stderr or r.stdout or "").strip()[-500:])
         if check:
             raise RuntimeError(f"command failed ({r.returncode}): {' '.join(map(str, cmd))}")
     return r
@@ -466,14 +478,39 @@ def grep_count(root, pattern, suffixes=(".java", ".kt")):
 
 def step_clone():
     info("== step 1: clone exteraless pinned 0a2820e (13.4.6) ==")
-    if EXTERA.exists():
-        shutil.rmtree(EXTERA)
-    run(["git", "clone", "--no-checkout",
-         "https://github.com/exteraless/exteraless.git", "extera"], cwd=ROOT)
-    run(["git", "fetch", "--depth", "1", "origin", EXTERALESS_SHA], cwd=EXTERA)
-    run(["git", "checkout", "FETCH_HEAD"], cwd=EXTERA)
-    run(["git", "submodule", "update", "--init", "--recursive",
-         "--depth", "1"], cwd=EXTERA)
+    # Shallow-fetch only the pinned commit. Run 52828172145 died ~104s into
+    # this step with a 682-byte log, consistent with the previous full
+    # `git clone --no-checkout` of the whole history failing mid-transfer;
+    # a depth-1 fetch of the pinned SHA moves a fraction of the data.
+    # Retry transient network failures instead of failing the whole run.
+    last_err = None
+    for attempt in range(1, 4):
+        try:
+            if EXTERA.exists():
+                shutil.rmtree(EXTERA)
+            EXTERA.mkdir(parents=True)
+            run(["git", "init", "-q"], cwd=EXTERA)
+            run(["git", "remote", "add", "origin",
+                 "https://github.com/exteraless/exteraless.git"], cwd=EXTERA)
+            run(["git", "fetch", "--depth", "1", "origin", EXTERALESS_SHA],
+                cwd=EXTERA)
+            run(["git", "checkout", "-q", "FETCH_HEAD"], cwd=EXTERA)
+            last_err = None
+            break
+        except Exception as e:
+            last_err = e
+            warn(f"clone attempt {attempt}/3 failed: {e}")
+    if last_err is not None:
+        raise last_err
+    # Submodules: shallow first; some hosts refuse fetch-by-SHA at depth 1,
+    # so fall back to a full submodule clone before giving up.
+    try:
+        run(["git", "submodule", "update", "--init", "--recursive",
+             "--depth", "1"], cwd=EXTERA)
+    except Exception as e:
+        warn(f"shallow submodule update failed ({e}); retrying full")
+        run(["git", "submodule", "update", "--init", "--recursive"],
+            cwd=EXTERA)
     run(["git", "log", "--oneline", "-1"], cwd=EXTERA)
     pc = EXTERA / ("TMessagesProj/src/main/java/app/exteraless/plugins"
                    "/PluginsController.java")
