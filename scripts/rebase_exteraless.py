@@ -550,6 +550,31 @@ def step_gradle_properties():
     info("verCode 1261 -> 74219 (installs over 73049)")
 
 
+OVERLAY_COPY = [
+    ("tree", "src/main/java/org/telegram/messenger/amin",
+     "src/main/java/org/telegram/messenger/amin"),
+    ("file", "src/main/java/org/telegram/ui/Wallet/WalletPluginFreeze.java",
+     "src/main/java/org/telegram/ui/Wallet/WalletPluginFreeze.java"),
+    # tw/nekomimi is NOT copied: exteraless ships its native nekogram tree.
+    ("glob", "src/main/res/drawable/amingram_*",
+     "src/main/res"),
+    ("glob", "src/main/res/drawable-*/msg_plugins.png",
+     "src/main/res"),
+    # Launcher icons: manifest step 9 repoints ic_launcher_exteraless to
+    # the overlay ic_launcher (Ryoku Frame) in res/mipmap-anydpi-v26.
+    ("glob", "src/main/res/mipmap-anydpi-v26/ic_launcher*.xml",
+     "src/main/res"),
+    ("glob", "src/main/res/mipmap-anydpi-v26/amingram_icon_*",
+     "src/main/res"),
+    ("file", "src/main/assets/amingram/hub_marble.webp",
+     "src/main/assets/amingram/hub_marble.webp"),
+    ("glob", "src/main/assets/amingram_pyplugins/*.plugin",
+     "src/main/assets/amingram_pyplugins"),
+    ("tree", "src/main/assets/fonts/ryoku",
+     "src/main/assets/fonts/ryoku"),
+]
+
+
 def step_overlay():
     info("== step 3: copy selective overlay ==")
     copied = 0
