@@ -43,10 +43,15 @@ Steps:
  11. Auto-extract missing R.string.* for amin code. Fail if nowhere.
  12. Fail-fast verification before the build.
  13. Append a Gradle buildFinished hook to extera/build.gradle that
-     re-prints compiler errors from ../build.log as ::error annotations
-     (the workflow's own annotate step cannot be pushed -- GitHub App
-     has no workflows permission -- and build logs need sign-in, while
-     annotations are readable via the public API).
+     re-prints compiler errors from ../build.log as ::warning
+     annotations, and wrap extera/gradlew to do the same after the
+     JVM exits (the workflow's own annotate step cannot be pushed --
+     GitHub App has no workflows permission -- and build logs need
+     sign-in, while annotations are readable via the public API).
+     WARNING, not error: GitHub caps error annotations at 10 per
+     step and javac's own errors fill that cap (run 53021022281:
+     exactly 10 "cannot find symbol", hook's ::error title=build
+     lines dropped); the warning cap is separate and unused.
 
 No secrets are read or written by this script.
 """
@@ -1767,42 +1772,92 @@ BUILD_ANNOTATION_HOOK = r"""
 // AminGram rebase: surface compiler errors as GitHub annotations.
 // The workflow cannot carry an annotate step (GitHub App has no
 // workflows permission) and build logs/artifacts need sign-in, but
-// ::error annotations are readable via the public API. The build
-// step tees Gradle output to ../build.log; on failure, re-print the
-// first compiler error lines (with symbol/location detail) from it.
+// annotations are readable via the public API. The build step tees
+// Gradle output to ../build.log; on failure, re-print the first
+// compiler error lines (with symbol/location detail) from it.
+// ::warning, NOT ::error: GitHub caps error annotations at 10 per
+// step and javac fills that cap first (run 53021022281), dropping
+// these; the warning cap is separate.
 gradle.buildFinished { result ->
     if (result.failure != null) {
         try {
             def logFile = new File(rootDir.parentFile, 'build.log')
             if (logFile.exists()) {
                 def lines = logFile.readLines('UTF-8')
+                def seen = new HashSet()
                 int shown = 0
-                for (int i = 0; i < lines.size() && shown < 8; i++) {
+                for (int i = 0; i < lines.size() && shown < 9; i++) {
                     def ln = lines[i]
                     if (ln.contains('error:') || ln.startsWith('e: ')) {
                         def detail = ln.trim()
                         for (int j = i + 1; j < Math.min(i + 7, lines.size()); j++) {
                             def s = lines[j].trim()
+                            if (s.contains('error:') || s.startsWith('e: ')) break
                             if (s.startsWith('symbol:') || s.startsWith('location:')) {
                                 detail += ' | ' + s
                             }
                         }
+                        if (!seen.add(detail)) continue
                         def esc = detail.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
-                        println '::error title=build::' + esc.take(850)
+                        println '::warning title=build::' + esc.take(850)
                         shown++
                     }
                 }
                 if (shown == 0) {
-                    println '::error title=build::build failed; no compiler error lines found in build.log'
+                    println '::warning title=build::build failed; no compiler error lines found in build.log'
                 }
             } else {
-                println '::error title=build::build failed; build.log not found next to extera/'
+                println '::warning title=build::build failed; build.log not found next to extera/'
             }
         } catch (Exception e) {
-            println '::error title=build::annotation hook failed: ' + e.message
+            println '::warning title=build::annotation hook failed: ' + e.message
         }
     }
 }
+"""
+
+# Fallback channel for the same diagnostics, in case the buildFinished
+# hook does not run / its output is not parsed (run 53021022281 showed
+# no title=build annotations at all): wrap gradlew so that after the
+# JVM exits non-zero, it re-prints compiler errors from ../build.log
+# as ::warning annotations, then exits with Gradle's code. Whichever
+# channel fires first fills the warning cap; duplicates are dropped.
+GRADLEW_ANNOTATE = r"""
+__amingram_rc=$?
+if [ $__amingram_rc -ne 0 ]; then
+    sleep 2
+    python3 - <<'PYEOF' || true
+import pathlib
+log = pathlib.Path("../build.log")
+if log.is_file():
+    lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+    seen, shown = set(), 0
+    for i, ln in enumerate(lines):
+        if shown >= 9:
+            break
+        if "error:" in ln or ln.startswith("e: "):
+            detail = ln.strip()
+            for s in lines[i + 1:i + 7]:
+                s = s.strip()
+                if "error:" in s or s.startswith("e: "):
+                    break
+                if s.startswith(("symbol:", "location:")):
+                    detail += " | " + s
+            if detail in seen:
+                continue
+            seen.add(detail)
+            esc = detail.replace("%", "%25").replace("\r", "%0D")
+            print("::warning title=build::" + esc[:850], flush=True)
+            shown += 1
+    if shown == 0:
+        print("::warning title=build::build failed; gradlew wrapper "
+              "found no compiler error lines in build.log", flush=True)
+else:
+    print("::warning title=build::build failed; gradlew wrapper "
+          "found no build.log next to extera/", flush=True)
+PYEOF
+fi
+exit $__amingram_rc
 """
 
 
@@ -1815,9 +1870,27 @@ def step_build_annotations():
     t = read(bg)
     if "AminGram rebase: surface compiler errors" in t:
         info("  annotation hook already present")
+    else:
+        write(bg, t.rstrip("\n") + "\n" + BUILD_ANNOTATION_HOOK)
+        info("  annotation hook appended to extera/build.gradle")
+    # gradlew fallback: drop the final `exec` so the wrapper shell
+    # survives the JVM and can annotate from ../build.log itself.
+    gw = EXTERA / "gradlew"
+    if not gw.is_file():
+        warn("extera/gradlew not found; annotation fallback skipped")
         return
-    write(bg, t.rstrip("\n") + "\n" + BUILD_ANNOTATION_HOOK)
-    info("  annotation hook appended to extera/build.gradle")
+    g = read(gw)
+    if "__amingram_rc" in g:
+        info("  gradlew annotation wrapper already present")
+        return
+    lines = g.splitlines()
+    for i in range(len(lines) - 1, -1, -1):
+        if lines[i].startswith('exec "$JAVACMD"'):
+            lines[i] = lines[i][len("exec "):]
+            write(gw, "\n".join(lines) + "\n" + GRADLEW_ANNOTATE)
+            info("  gradlew wrapped for build-error annotations")
+            return
+    warn("gradlew exec line not found; annotation fallback skipped")
 
 
 def main():
