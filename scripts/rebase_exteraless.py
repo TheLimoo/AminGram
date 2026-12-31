@@ -105,9 +105,15 @@ def run(cmd, cwd=None, check=True):
     if r.returncode != 0:
         log("CMD-OUT", (r.stdout or "").strip()[-2000:])
         log("CMD-ERR", (r.stderr or "").strip()[-2000:])
-        annotate_error(
-            f"cmd failed ({r.returncode}): {' '.join(map(str, cmd))} :: "
-            + (r.stderr or r.stdout or "").strip()[-500:])
+        # Only annotate real failures. check=False calls are probes (e.g.
+        # git apply --check hunk tests) whose failure is expected and
+        # handled by the caller; annotating them flooded the check-run
+        # annotation list (run 52913670932: 10 probe errors) and hid the
+        # actual fail() annotations behind GitHub's display cap.
+        if check:
+            annotate_error(
+                f"cmd failed ({r.returncode}): {' '.join(map(str, cmd))} :: "
+                + (r.stderr or r.stdout or "").strip()[-500:])
         if check:
             raise RuntimeError(f"command failed ({r.returncode}): {' '.join(map(str, cmd))}")
     return r
@@ -1555,6 +1561,13 @@ def main():
     for f in FAILURES:
         print(f"  FAIL: {f}")
     if FAILURES:
+        skips = "; ".join(
+            f"{name} skipped={s}" for name, (a, s, r)
+            in sorted(PATCH_STATS.items()) if s)
+        annotate_error(
+            f"REBASE FAILED failures={len(FAILURES)}: "
+            + " | ".join(FAILURES[:5])
+            + (f" || patch skips: {skips}" if skips else ""))
         print("REBASE FAILED — fix the failures above and re-run.")
         sys.exit(1)
     print("REBASE OK — extera/ is ready to build.")
