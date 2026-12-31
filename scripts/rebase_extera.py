@@ -502,14 +502,14 @@ def step_clone():
         warn("shallow submodule update failed; retrying full")
         run(["git", "submodule", "update", "--init", "--recursive"],
             cwd=EXTERA, check=False)
-    for sub in ("TMessagesProj/lib/jlatexmath/jlatexmath",
+    for sub in ("TMessagesProj_Modules/jlatexmath",
                 "TMessagesProj_Modules/media"):
         if not (EXTERA / sub).exists():
             warn(f"submodule {sub} missing after clone; running submodule update")
             run(["git", "submodule", "update", "--init", "--recursive",
                  "--depth", "1"], cwd=EXTERA)
             break
-    for sub in ("TMessagesProj/lib/jlatexmath/jlatexmath",
+    for sub in ("TMessagesProj_Modules/jlatexmath",
                 "TMessagesProj_Modules/media"):
         if not (EXTERA / sub).exists():
             fail(f"submodule {sub} still missing after update")
@@ -1157,49 +1157,56 @@ def step_ai_delete():
     # -- VoiceRecognitionController.java (exteraGram moved it to
     # com.exteragram.messenger.speech)
     p = SRC / "java/com/exteragram/messenger/speech/VoiceRecognitionController.java"
-    t = read(p)
-    t, n = delete_import_lines(t, [AI_PKG])
-    info(f"  VoiceRecognitionController: removed {n} ai imports")
-    lines = t.split("\n")
-    kept = []
-    n_field = 0
-    for ln in lines:
-        if re.search(r'\bClient\s+client\s*;', ln):
-            n_field += 1
-            continue
-        kept.append(ln)
-    t = "\n".join(kept)
-    info(f"  VoiceRecognitionController: Client field deleted: {n_field}")
-    # construction block: `client = new Client.Builder()` ... `.build();`
-    lines = t.split("\n")
-    out = []
-    i = 0
-    n_ctor = 0
-    while i < len(lines):
-        if "new Client.Builder()" in lines[i]:
-            j = i
-            while j < len(lines) and ".build();" not in lines[j]:
-                j += 1
-            if j < len(lines):
-                n_ctor += 1
-                i = j + 1
+    if not p.exists():
+        # 13.5.0 removed it (replaced by org.telegram.ui.Dictation, which
+        # has no com.exteragram.messenger.ai refs; verify sweep checks).
+        info("  VoiceRecognitionController: absent in 13.5.0, skipping")
+        p = None
+    t = read(p) if p else None
+    if p:
+        t, n = delete_import_lines(t, [AI_PKG])
+        info(f"  VoiceRecognitionController: removed {n} ai imports")
+        lines = t.split("\n")
+        kept = []
+        n_field = 0
+        for ln in lines:
+            if re.search(r'\bClient\s+client\s*;', ln):
+                n_field += 1
                 continue
-            warn("VoiceRecognitionController: Client.Builder block unterminated")
-        out.append(lines[i])
-        i += 1
-    t = "\n".join(out)
-    info(f"  VoiceRecognitionController: Client.Builder block deleted: {n_ctor}")
-    t, ok = replace_if_else_with_else(t, "AiController")
-    if not ok:
-        t, ok = replace_if_else_with_else(t, "postprocessingWithAi")
-    if not ok:
-        t, ok = replace_if_else_with_else(t, "AiConfig")
-    if not ok:
-        t, ok = replace_if_else_with_else(t, "getTelegramAi")
-    info(f"  VoiceRecognitionController: AI if/else -> saveResult: {ok}")
-    if not ok:
-        fail("VoiceRecognitionController: AI post-processing if/else not found")
-    write(p, t)
+            kept.append(ln)
+        t = "\n".join(kept)
+        info(f"  VoiceRecognitionController: Client field deleted: {n_field}")
+        # construction block: `client = new Client.Builder()` ... `.build();`
+        lines = t.split("\n")
+        out = []
+        i = 0
+        n_ctor = 0
+        while i < len(lines):
+            if "new Client.Builder()" in lines[i]:
+                j = i
+                while j < len(lines) and ".build();" not in lines[j]:
+                    j += 1
+                if j < len(lines):
+                    n_ctor += 1
+                    i = j + 1
+                    continue
+                warn("VoiceRecognitionController: Client.Builder block unterminated")
+            out.append(lines[i])
+            i += 1
+        t = "\n".join(out)
+        info(f"  VoiceRecognitionController: Client.Builder block deleted: {n_ctor}")
+        t, ok = replace_if_else_with_else(t, "AiController")
+        if not ok:
+            t, ok = replace_if_else_with_else(t, "postprocessingWithAi")
+        if not ok:
+            t, ok = replace_if_else_with_else(t, "AiConfig")
+        if not ok:
+            t, ok = replace_if_else_with_else(t, "getTelegramAi")
+        info(f"  VoiceRecognitionController: AI if/else -> saveResult: {ok}")
+        if not ok:
+            fail("VoiceRecognitionController: AI post-processing if/else not found")
+        write(p, t)
+
 
     # -- ChatActivity.java (AI Generate menu item, text-selection AI hook,
     #    ai Client field/getter)
