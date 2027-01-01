@@ -1167,8 +1167,46 @@ def step_freetranslate():
 
 def step_speedboost():
     info("== step 8: speed-boost hooks (best-effort) ==")
+    # 13.5.0 moved MessagesController.getfileExperimentalParams into the
+    # read-only app config (config.getfileExperimentalParams.get()), so
+    # AminHooks.syncSpeedBoostFlagOnController's assignment no longer
+    # compiles (run 53107704364). Neutralize it and gate FileLoadOperation
+    # on Amin's boost level directly instead (below).
+    ah = SRC / "java/org/telegram/messenger/amin/AminHooks.java"
+    at = read(ah)
+    assign = ("MessagesController.getInstance(account)"
+              ".getfileExperimentalParams = true;")
+    if assign in at:
+        at = at.replace(
+            assign,
+            "// 13.5.0: flag is read-only app config now; "
+            "FileLoadOperation gate patched by rebase step_speedboost.",
+            1)
+        write(ah, at)
+        info("  AminHooks: getfileExperimentalParams assignment removed")
+    elif ".getfileExperimentalParams = " in at:
+        fail("AminHooks: unexpected getfileExperimentalParams assignment "
+             "shape; update step_speedboost")
+    else:
+        info("  AminHooks: no getfileExperimentalParams assignment")
     flo = SRC / "java/org/telegram/messenger/FileLoadOperation.java"
     t = read(flo)
+    gate_old = ("MessagesController.getInstance(currentAccount).config"
+                ".getfileExperimentalParams.get()) && !forceSmallChunk")
+    gate_new = ("MessagesController.getInstance(currentAccount).config"
+                ".getfileExperimentalParams.get() || "
+                "org.telegram.messenger.amin.AminHooks"
+                ".downloadBoostBigChunkBytes(forceSmallChunk) > 0) "
+                "&& !forceSmallChunk")
+    if "downloadBoostBigChunkBytes(forceSmallChunk) > 0) &&" in t:
+        info("  FileLoadOperation: Amin boost gate already present")
+    elif gate_old in t:
+        t = t.replace(gate_old, gate_new, 1)
+        write(flo, t)
+        info("  FileLoadOperation: Amin boost gate added to updateParams")
+    else:
+        warn("  FileLoadOperation: getfileExperimentalParams gate anchor "
+             "not found; Amin download boost may not engage")
     target = "maxDownloadRequestsBig = 8;"
     hook = ("maxDownloadRequestsBig = org.telegram.messenger.amin.AminHooks"
             ".downloadBoostMaxRequests(forceSmallChunk) > 0 ? "
