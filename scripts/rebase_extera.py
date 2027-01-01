@@ -1669,6 +1669,76 @@ exit $__amingram_rc
 """
 
 
+# --------------------------------------------------------------------------
+# Step 12b: TLGen renames (exteraGram 13.5.0 TL migration)
+# --------------------------------------------------------------------------
+# Upstream 13.5.0 moved boxed TL types out of TLRPC into generated
+# org.telegram.tlgen classes (Tools/old_method_names.txt upstream).
+# Overlay/patch/script-inserted code still names the old TLRPC.* types,
+# which no longer exist (run 53043617963: AminHooks TLRPC.User/Dialog/
+# Update cannot-find-symbol). Rename across the whole merged tree;
+# upstream code already uses the new names, so only our code changes.
+# Types upstream kept in TLRPC (Message, Photo, Document, PhotoSize,
+# MessageMedia, DocumentAttribute, TL_textWithEntities, ...) are NOT
+# in this map.
+TLGEN_RENAMES = {
+    "TLRPC.User": "TLGen_User",
+    "TLRPC.UserFull": "TLGen_UserFull",
+    "TLRPC.Dialog": "TLGen_Dialog",
+    "TLRPC.Update": "TLGen_Update",
+    "TLRPC.Updates": "TLGen_Updates",
+    "TLRPC.Chat": "TLGen_Chat",
+    "TLRPC.InputPeer": "TLGen_InputPeer",
+    "TLRPC.MessageFwdHeader": "TLGen_MessageFwdHeader",
+    "TLRPC.TL_dialog": "TLGen_Dialog_dialog",
+    "TLRPC.Poll": "TLGen_Poll",
+    "TLRPC.TL_updates": "TLGen_Updates_updates",
+    "TLRPC.TL_updatesCombined": "TLGen_Updates_updatesCombined",
+    "TLRPC.TL_userStatusOnline": "TLGen_UserStatus_userStatusOnline",
+    "TLRPC.TL_attachMenuBot": "TLGen_AttachMenuBot_attachMenuBot",
+    "TLRPC.TL_messages_translateText": "TLMethod_messages_translateText",
+    "TLRPC.TL_messages_editMessage": "TLMethod_messages_editMessage",
+    "TLRPC.TL_messages_sendReaction": "TLMethod_messages_sendReaction",
+    "TLRPC.TL_messages_updatePinnedMessage":
+        "TLMethod_messages_updatePinnedMessage",
+    "TLRPC.TL_messages_readDiscussion": "TLMethod_messages_readDiscussion",
+    "TLRPC.TL_contacts_getSponsoredPeers":
+        "TLMethod_contacts_getSponsoredPeers",
+}
+
+
+def step_tlgen_renames():
+    info("== step 12b: TLGen renames for overlay/patch code ==")
+    patterns = [(re.compile(r"\b" + re.escape(old) + r"\b"), new)
+                for old, new in TLGEN_RENAMES.items()]
+    changed_files = 0
+    total = 0
+    for p in sorted(SRC.rglob("*")):
+        if p.suffix not in (".java", ".kt") or not p.is_file():
+            continue
+        t = read(p)
+        orig = t
+        n = 0
+        for pat, new in patterns:
+            t, c = pat.subn(new, t)
+            n += c
+        if not n:
+            continue
+        if "org.telegram.tlgen" not in t:
+            semi = ";" if p.suffix == ".java" else ""
+            imp = f"import org.telegram.tlgen.*{semi}\n"
+            m = re.search(r"^package [^\n]*\n", t, re.M)
+            if m:
+                t = t[:m.end()] + "\n" + imp + t[m.end():]
+            else:
+                t = imp + t
+        write(p, t)
+        changed_files += 1
+        total += n
+        info(f"  {p.relative_to(SRC)}: {n} renames")
+    info(f"TLGen renames: {total} in {changed_files} files")
+
+
 def step_build_annotations():
     info("== step 13: Gradle build-error annotation hook ==")
     bg = EXTERA / "build.gradle"
@@ -1707,7 +1777,8 @@ def main():
              step_amin_option_ids, step_patches,
              step_settings_rows, step_hub, step_freetranslate,
              step_speedboost, step_rebrand_strings, step_google_services,
-             step_missing_strings, step_verify, step_build_annotations]
+             step_missing_strings, step_tlgen_renames, step_verify,
+             step_build_annotations]
     for fn in steps:
         try:
             fn()
@@ -1720,6 +1791,21 @@ def main():
         print(f"  {name}: applied={a} skipped={s}")
         for r in reasons:
             print(f"      skip: {r}")
+    # Patch hunk summary as ::warning annotations (readable via the
+    # public annotations API; the log itself needs sign-in).
+    summary = "PATCH SUMMARY: " + "; ".join(
+        f"{name} applied={a} skipped={s}"
+        for name, (a, s, _r) in sorted(PATCH_STATS.items()))
+    chunk = ""
+    for part in summary.split("; "):
+        if chunk and len(chunk) + len(part) + 2 > 850:
+            print("::warning title=patch-summary::"
+                  + chunk.replace("%", "%25").replace("\n", "%0A"),
+                  flush=True)
+            chunk = "PATCH SUMMARY (cont): "
+        chunk += part + "; "
+    print("::warning title=patch-summary::"
+          + chunk.replace("%", "%25").replace("\n", "%0A"), flush=True)
     print(f"WARNINGS: {len(WARNINGS)}")
     for w in WARNINGS:
         print(f"  warn: {w}")
