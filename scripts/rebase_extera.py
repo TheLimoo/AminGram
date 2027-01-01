@@ -1494,6 +1494,15 @@ def step_verify():
         ("exteraless package refs in src", TM / "src", r"app\.exteraless\."),
         ("LauncherIconController in amin tree",
          SRC / "java/org/telegram/messenger/amin", r"LauncherIconController"),
+        # TLGen migration leftovers in our own code (run 53082918926):
+        # renamed types must be bare TLGen_*/TLMethod_* with the tlgen
+        # wildcard import, never org.telegram.tgnet[.tl].TLGen_*, and
+        # the old TL_update class must be gone entirely.
+        ("fully-qualified TLGen refs in amin tree",
+         SRC / "java/org/telegram/messenger/amin",
+         r"org\.telegram\.tgnet\.(?:tl\.)?TLGen_"),
+        ("TL_update refs in amin tree",
+         SRC / "java/org/telegram/messenger/amin", r"\bTL_update\.TL_"),
     ]
     for label, root, pat in checks:
         hits = grep_count(root, pat)
@@ -1670,6 +1679,93 @@ exit $__amingram_rc
 
 
 # --------------------------------------------------------------------------
+# Step 4c: repair -C1 fuzz misplacements (generic brace context)
+# --------------------------------------------------------------------------
+# git apply -C1 keeps only one context line each side. Two keeper hunks
+# have bare "}" on both sides, so when full context fails the hunk can
+# land at the first brace pair near its original offset instead of its
+# real home:
+#  - 0014 hunk 5 (ChatAttachAlert amin plugin rows): upstream added
+#    naturalWidths.clear() between the closing brace and
+#    super.notifyDataSetChanged(), full context failed, and the block
+#    landed in getThemeDescriptions() at line 6801 (run 53082918926:
+#    aminMenuPlugins/buttonsCount cannot-find-symbol). Its real home is
+#    ButtonsAdapter.notifyDataSetChanged(), right before that anchor.
+#  - 0018 hunk 2 (ChatActivity addMessageDetailsOption): same shape;
+#    its real home is the end of the options-building method, right
+#    before showWelcomeMessageRevertOption.
+# Both repairs are idempotent and fail the rebase step (fast, named)
+# if their anchors disappear upstream.
+
+def step_patch_repairs():
+    info("== step 4c: repair -C1 fuzz misplacements ==")
+    p = SRC / "java/org/telegram/ui/Components/ChatAttachAlert.java"
+    if not p.is_file():
+        fail("ChatAttachAlert.java not found for 0014 repair")
+    else:
+        t = read(p)
+        block = ("                aminPluginStartRow = buttonsCount;\n"
+                 "                aminMenuPlugins = org.telegram.messenger"
+                 ".amin.AminHooks.attachMenuPlugins();\n"
+                 "                if (aminMenuPlugins != null) {\n"
+                 "                    buttonsCount += aminMenuPlugins.size();\n"
+                 "                }\n"
+                 "                aminPluginEndRow = buttonsCount;\n")
+        anchor = ("            }\n"
+                  "            naturalWidths.clear();\n"
+                  "            super.notifyDataSetChanged();")
+        if block not in t:
+            fail("ChatAttachAlert: amin plugin row block not found "
+                 "(0014 hunk 5 did not apply?)")
+        elif anchor not in t:
+            fail("ChatAttachAlert: naturalWidths anchor not found for "
+                 "amin plugin row repair")
+        elif block + anchor in t:
+            info("  ChatAttachAlert amin plugin rows already in "
+                 "ButtonsAdapter.notifyDataSetChanged")
+        else:
+            t = t.replace(block, "", 1)
+            t = t.replace(anchor, block + anchor, 1)
+            write(p, t)
+            info("  ChatAttachAlert: moved amin plugin rows into "
+                 "ButtonsAdapter.notifyDataSetChanged "
+                 "(0014 hunk 5 -C1 misplacement)")
+    p = SRC / "java/org/telegram/ui/ChatActivity.java"
+    if not p.is_file():
+        fail("ChatActivity.java not found for 0018 repair")
+        return
+    t = read(p)
+    line = ("        org.telegram.messenger.amin.AminHooks"
+            ".addMessageDetailsOption(icons, items, options);\n")
+    marker = "    private boolean showWelcomeMessageRevertOption("
+    if line not in t:
+        fail("ChatActivity: addMessageDetailsOption line not found "
+             "(0018 hunk 2 did not apply?)")
+    elif marker not in t:
+        warn("ChatActivity: showWelcomeMessageRevertOption anchor gone; "
+             "addMessageDetailsOption placement unverified")
+    else:
+        before = t[:t.find(marker)]
+        if "addMessageDetailsOption" in "\n".join(
+                before.splitlines()[-8:]):
+            info("  ChatActivity addMessageDetailsOption already before "
+                 "showWelcomeMessageRevertOption")
+            return
+        anchor = "\n    }\n\n" + marker
+        if anchor not in t:
+            fail("ChatActivity: closing-brace anchor before "
+                 "showWelcomeMessageRevertOption not found")
+            return
+        t = t.replace("\n" + line, "\n", 1)
+        if line in t:  # no preceding blank line in the misplaced copy
+            t = t.replace(line, "", 1)
+        t = t.replace(anchor, "\n\n" + line + "    }\n\n" + marker, 1)
+        write(p, t)
+        info("  ChatActivity: moved addMessageDetailsOption before "
+             "showWelcomeMessageRevertOption (0018 hunk 2 -C1 repair)")
+
+
+# --------------------------------------------------------------------------
 # Step 12b: TLGen renames (exteraGram 13.5.0 TL migration)
 # --------------------------------------------------------------------------
 # Upstream 13.5.0 moved boxed TL types out of TLRPC into generated
@@ -1704,13 +1800,29 @@ TLGEN_RENAMES = {
     "TLRPC.TL_messages_readDiscussion": "TLMethod_messages_readDiscussion",
     "TLRPC.TL_contacts_getSponsoredPeers":
         "TLMethod_contacts_getSponsoredPeers",
+    # Constructors of the old TL_update class (org.telegram.tgnet.tl
+    # .TL_update no longer exists upstream; run 53082918926). Names
+    # verified in upstream Tools/old_method_names.txt.
+    "TL_update.TL_updateEditMessage": "TLGen_Update_updateEditMessage",
+    "TL_update.TL_updateEditChannelMessage":
+        "TLGen_Update_updateEditChannelMessage",
+    "TL_update.TL_updateUserStatus": "TLGen_Update_updateUserStatus",
 }
 
 
 def step_tlgen_renames():
     info("== step 12b: TLGen renames for overlay/patch code ==")
-    patterns = [(re.compile(r"\b" + re.escape(old) + r"\b"), new)
+    # Fully-qualified old forms first: org.telegram.tgnet.TLRPC.Update
+    # (DeletedStore) and org.telegram.tgnet.tl.TL_update.TL_update*
+    # (DeletedStore/AminHooks) must lose the whole prefix, not become
+    # org.telegram.tgnet.TLGen_Update (run 53082918926: "class
+    # TLGen_Update, location: package org.telegram.tgnet"). Kept types
+    # (org.telegram.tgnet.TLRPC.Message) are not in the map and stay.
+    patterns = [(re.compile(r"\borg\.telegram\.tgnet\.(?:tl\.)?"
+                            + re.escape(old) + r"\b"), new)
                 for old, new in TLGEN_RENAMES.items()]
+    patterns += [(re.compile(r"\b" + re.escape(old) + r"\b"), new)
+                 for old, new in TLGEN_RENAMES.items()]
     changed_files = 0
     total = 0
     for p in sorted(SRC.rglob("*")):
@@ -1774,7 +1886,7 @@ def step_build_annotations():
 
 def main():
     steps = [step_clone, step_gradle_properties, step_overlay,
-             step_amin_option_ids, step_patches,
+             step_amin_option_ids, step_patches, step_patch_repairs,
              step_settings_rows, step_hub, step_freetranslate,
              step_speedboost, step_rebrand_strings, step_google_services,
              step_missing_strings, step_tlgen_renames, step_verify,
